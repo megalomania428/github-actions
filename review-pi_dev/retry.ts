@@ -27,6 +27,7 @@ interface Model {
 }
 interface Options {
   signal?: Signal
+  sessionId?: string
 }
 interface Message {
   role: 'assistant'
@@ -57,13 +58,23 @@ interface Compat {
 // interception of an earlier load and joins it instead of intercepting again. Change
 // the version once the shape of the hook changes.
 const HOOK: unique symbol = Symbol.for('review-pi_dev.retry.runtime.v1')
-// A load of any version of this module that joined the interception.
+// How a load recognized a request of its session.
+type Claim = 'session' | 'signal'
+// A load of any version of this module that joined the interception. Loads of commit
+// 9409057 have neither claim nor serve, and each serves every request handed to it.
 interface Load {
   request: (base: StreamFunction, model: Model, context: unknown,
     options: Options | undefined) => Stream
+  claim?: (options: Options | undefined) => Claim | undefined
+  serve?: (base: StreamFunction, model: Model, context: unknown,
+    options: Options | undefined, claim: Claim | undefined) => Stream
 }
-// Requests take the budget and pi.events of the last active load, and go to the methods
-// of the runtime without retries while no load is active.
+type Owner = Required<Load>
+const isOwner = (load: Load): load is Owner =>
+  typeof load.claim === 'function' && typeof load.serve === 'function'
+// Every version hands a request to the last active load, so that each request has one
+// load whatever versions share the runtime, and without one the request goes to the
+// runtime without retries.
 interface Hook {
   readonly loads: Load[]
 }
@@ -74,6 +85,9 @@ interface Runtime {
 }
 interface Context {
   modelRegistry: object
+  sessionManager: {
+    getSessionId: () => string
+  }
 }
 interface PiRetry {
   enabled?: unknown
@@ -85,6 +99,11 @@ type Settings = Record<string, unknown>
 interface UpdateEvent {
   assistantMessageEvent: object
 }
+// session_before_compact or session_before_tree.
+interface OperationEvent {
+  signal?: unknown
+}
+type Operation = 'compaction' | 'tree'
 interface Api {
   on: <T>(name: string, handler: (event: T, ctx: Context) => void) => void
   events: {
@@ -189,12 +208,15 @@ function hookOf (runtime: Runtime): Hook {
 // Shared state of all requests of one load of the extension: the retry budget and the
 // assistant events already handled by the extensions loaded before this one, log.ts
 // among them.
-class Retries implements Load {
+class Retries implements Owner {
   readonly compat: Compat
   readonly budget: number
   private readonly pi: Api
   private active = true
   private loads: Load[] | undefined
+  private context: Context | undefined
+  private session: string | undefined
+  private readonly signals = new Map<Operation, WeakSet<object>>()
   private readonly handled = new WeakSet<object>()
   private readonly waiters = new Map<object, () => void>()
   constructor (pi: Api, compat: Compat, budget: number) {
@@ -234,8 +256,11 @@ class Retries implements Load {
   // Join the interception of the runtime of the session as its last active load.
   attach (ctx: Context): void {
     if (!this.active || this.loads !== undefined) return
-    this.loads = hookOf(runtimeOf(ctx.modelRegistry)).loads
-    this.loads.push(this)
+    const loads = hookOf(runtimeOf(ctx.modelRegistry)).loads
+    this.session = ctx.sessionManager.getSessionId()
+    this.context = ctx
+    this.loads = loads
+    loads.push(this)
   }
 
   // Leave the interception when the session ends: after /reload the runtime is the same,
@@ -246,9 +271,69 @@ class Retries implements Load {
     if (index >= 0) this.loads?.splice(index, 1)
   }
 
+  // Pi passes the signal of the event to the requests of the operation, whose session
+  // ids are random.
+  remember (operation: Operation, signal: unknown): void {
+    if (typeof signal !== 'object' || signal === null) return
+    const signals = this.signals.get(operation) ?? new WeakSet<object>()
+    signals.add(signal)
+    this.signals.set(operation, signals)
+  }
+
+  // The events at the end of an operation carry no signal. A failed branch summary has
+  // no such event, but the weak set does not keep its signal alive.
+  forget (operation: Operation): void {
+    this.signals.delete(operation)
+  }
+
+  // A load whose pi went stale without session_shutdown leaves the interception here.
+  // A request with a signal of an operation waits for no message event, whatever its
+  // session id.
+  claim (options: Options | undefined): Claim | undefined {
+    const signal = options?.signal
+    let claim: Claim | undefined
+    if (signal !== undefined &&
+      [...this.signals.values()].some((signals) => signals.has(signal))) {
+      claim = 'signal'
+    } else if (this.session !== undefined && options?.sessionId === this.session) {
+      claim = 'session'
+    }
+    if (claim === undefined || !this.alive()) return undefined
+    return claim
+  }
+
+  // The context of a replaced or reloaded session throws on every field.
+  private alive (): boolean {
+    try {
+      this.context?.sessionManager.getSessionId()
+    } catch {
+      this.detach()
+    }
+    return this.active
+  }
+
+  // The last load of the session of the request serves it, found by the signal of the
+  // operation first, and the last active load serves a request without one.
   request (base: StreamFunction, model: Model, context: unknown,
     options: Options | undefined): Stream {
-    return new RetryingRequest(this, base, model, context, options).start()
+    const claims = [...(this.loads ?? [])].reverse().filter(isOwner)
+      .map((load) => ({ load, claim: load.claim(options) }))
+    const owner = claims.find(({ claim }) => claim === 'signal') ??
+      claims.find(({ claim }) => claim === 'session')
+    if (owner !== undefined) {
+      return owner.load.serve(base, model, context, options, owner.claim)
+    }
+    if (this.active) return this.serve(base, model, context, options, undefined)
+    // This load went stale and left the interception while it looked for the owner.
+    const last = this.loads?.at(-1)
+    return last === undefined
+      ? base(model, context, options)
+      : last.request(base, model, context, options)
+  }
+
+  serve (base: StreamFunction, model: Model, context: unknown,
+    options: Options | undefined, claim: Claim | undefined): Stream {
+    return new RetryingRequest(this, base, model, context, options, claim).start()
   }
 }
 // One LLM request: its attempts reach the agent through a single stream.
@@ -258,16 +343,18 @@ class RetryingRequest {
   private readonly model: Model
   private readonly context: unknown
   private readonly options: Options | undefined
+  private readonly claim: Claim | undefined
   private readonly stream: Stream
   private started = false
   private last: object | undefined
   constructor (retries: Retries, base: StreamFunction, model: Model, context: unknown,
-    options: Options | undefined) {
+    options: Options | undefined, claim: Claim | undefined) {
     this.retries = retries
     this.base = base
     this.model = model
     this.context = context
     this.options = options
+    this.claim = claim
     this.stream = retries.compat.createAssistantMessageEventStream()
   }
 
@@ -288,8 +375,9 @@ class RetryingRequest {
         return
       }
       const timer = sleep(delay * 1000, this.options?.signal)
-      // The notice must follow the events of the failed attempt in the log.
-      await this.retries.settle(this.last, timer)
+      // The notice must follow the events of the failed attempt in the log. Requests
+      // recognized by their signal, like compaction, never become message events.
+      if (this.claim !== 'signal') await this.retries.settle(this.last, timer)
       if (this.aborted()) {
         this.finish(this.abort(failure))
         return
@@ -374,6 +462,15 @@ export function install (pi: Api, compat: Compat, settings: Settings): void {
   pi.on<UpdateEvent>('message_update', (event) => {
     retries.handle(event.assistantMessageEvent)
   })
+  pi.on<OperationEvent>('session_before_compact', (event) => {
+    retries.remember('compaction', event.signal)
+  })
+  pi.on<unknown>('session_compact', () => { retries.forget('compaction') })
+  pi.on<unknown>('session_compact_failed', () => { retries.forget('compaction') })
+  pi.on<OperationEvent>('session_before_tree', (event) => {
+    retries.remember('tree', event.signal)
+  })
+  pi.on<unknown>('session_tree', () => { retries.forget('tree') })
   pi.on<unknown>('session_start', (_event, ctx) => { retries.attach(ctx) })
   pi.on<unknown>('session_shutdown', () => { retries.detach() })
 }

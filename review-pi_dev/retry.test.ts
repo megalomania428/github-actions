@@ -1,6 +1,7 @@
 // Tests of retry.ts with a fake pi, model runtime and timers, without LLM requests:
 // node --test review-pi_dev/retry.test.ts
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mock, test } from 'node:test'
 import { install } from './retry.ts'
 type Pi = Parameters<typeof install>[0]
@@ -124,10 +125,28 @@ class FakeRuntime {
     return streamOf(this.outcomes.shift() ?? succeeded())
   }
 }
-// Pi of one load of the extension, whose model registry holds the runtime.
+// Context of the handlers of a load, which throws once its pi is stale, as in pi.
+class FakeContext {
+  private readonly pi: FakePi
+  constructor (pi: FakePi) {
+    this.pi = pi
+  }
+
+  get modelRegistry (): object {
+    return this.pi.registry
+  }
+
+  get sessionManager (): { getSessionId: () => string } {
+    if (this.pi.stale) throw new Error('This extension ctx is stale')
+    return { getSessionId: () => this.pi.id }
+  }
+}
+// Pi of one load of the extension in its own session, whose model registry holds the
+// runtime.
 class FakePi {
   readonly handlers = new Map<string, Handler[]>()
   readonly notices: Notice[] = []
+  readonly id: string
   registry: object
   stale = false
   readonly events = {
@@ -138,7 +157,8 @@ class FakePi {
     }
   }
 
-  constructor (runtime: unknown) {
+  constructor (runtime: unknown, id = randomUUID()) {
+    this.id = id
     this.registry = { runtime }
   }
 
@@ -147,7 +167,7 @@ class FakePi {
   }
 
   fire (name: string, event: unknown = { type: name }): void {
-    const ctx = { modelRegistry: this.registry }
+    const ctx = new FakeContext(this)
     for (const handler of this.handlers.get(name) ?? []) handler(event, ctx)
   }
 }
@@ -178,6 +198,51 @@ async function collect (stream: AsyncIterable<Event>): Promise<Event[]> {
 }
 const ask = async (runtime: FakeRuntime, context: unknown = {}): Promise<Event[]> =>
   await collect(runtime.streamSimple(modelOf('omni'), context))
+const HOOK = Symbol.for('review-pi_dev.retry.runtime.v1')
+type Base = (model: Model, context: unknown, options?: unknown) => FakeStream
+interface Load {
+  request: (base: Base, model: Model, context: unknown, options?: unknown) => FakeStream
+}
+const loadsOf = (runtime: FakeRuntime): Load[] =>
+  (runtime as unknown as Record<symbol, { loads: Load[] }>)[HOOK].loads
+// Intercept the streams of the runtime as commit 9409057 does.
+function intercept9409057 (runtime: FakeRuntime): Load[] {
+  const hook = { loads: [] as Load[] }
+  Object.defineProperty(runtime, HOOK, { value: hook })
+  for (const name of ['stream', 'streamSimple'] as const) {
+    const base: Base = runtime[name].bind(runtime)
+    runtime[name] = (model: Model, context: unknown, options?: unknown): FakeStream => {
+      const load = hook.loads.at(-1)
+      return load === undefined
+        ? base(model, context, options)
+        : load.request(base, model, context, options)
+    }
+  }
+  return hook.loads
+}
+// A load of commit 9409057 knows nothing of sessions and serves every request handed to
+// it, here with the given number of retries and without delays.
+function load9409057 (retries: number): Load & { served: number } {
+  const load: Load & { served: number } = {
+    served: 0,
+    request: (base, model, context, options) => {
+      load.served++
+      const stream = new FakeStream()
+      void (async () => {
+        for (let attempt = 0; ; attempt++) {
+          const events: Event[] = []
+          for await (const event of base(model, context, options)) events.push(event)
+          if (events.at(-1)?.type === 'done' || attempt === retries) {
+            for (const event of events) stream.push(event)
+            return
+          }
+        }
+      })()
+      return stream
+    }
+  }
+  return load
+}
 mock.timers.enable({ apis: ['setTimeout'] })
 test('retries streamSimple of the runtime with the arguments as they are', async () => {
   const runtime = new FakeRuntime([failed('boom')])
@@ -424,3 +489,186 @@ test('llmRetries 0 turns the extension off and invalid settings fail', () => {
     }, /retry\.enabled: false/)
   }
 })
+test('a request with a session id goes to the load of that session', async () => {
+  const outcome = failed('a')
+  const runtime = new FakeRuntime([outcome])
+  const first = started(runtime)
+  const second = started(runtime)
+  const stream = runtime.streamSimple(modelOf('omni'), {}, { sessionId: first.id })
+  await tick()
+  second.fire('message_update', { assistantMessageEvent: outcome[1] })
+  await tick()
+  assert.equal(first.notices.length, 0)
+  first.fire('message_update', { assistantMessageEvent: outcome[1] })
+  await tick()
+  assert.deepEqual(first.notices.map((notice) => notice.error), ['a'])
+  assert.equal(runtime.calls.length, 1)
+  assert.equal((await collect(stream)).at(-1)?.type, 'done')
+  assert.equal(runtime.calls.length, 2)
+  assert.equal(second.notices.length, 0)
+})
+test('a request with the signal of a compaction or branch summary goes to its load',
+  async () => {
+    const operations = [
+      ['session_before_compact', 'session_compact'],
+      ['session_before_compact', 'session_compact_failed'],
+      ['session_before_tree', 'session_tree']
+    ]
+    for (const [before, after] of operations) {
+      for (const owned of ['random', 'first', 'second']) {
+        const runtime = new FakeRuntime([failed('a'), succeeded(), failed('a'),
+          succeeded(), failed('b')])
+        const first = started(runtime)
+        const second = started(runtime)
+        const { signal } = new AbortController()
+        first.fire(before, { type: before, signal })
+        const sessionId = { random: randomUUID(), first: first.id, second: second.id }
+        const options = { sessionId: sessionId[owned as keyof typeof sessionId], signal }
+        const stream = runtime.streamSimple(modelOf('omni'), {}, options)
+        await tick()
+        // The notice follows the failure without message_update, before the delay ends.
+        assert.deepEqual(first.notices.map((notice) => notice.error), ['a'])
+        assert.equal(runtime.calls.length, 1)
+        assert.equal((await collect(stream)).at(-1)?.type, 'done')
+        // The operation makes more requests before its end event, all of one load.
+        const again = runtime.streamSimple(modelOf('omni'), {}, options)
+        assert.equal((await collect(again)).at(-1)?.type, 'done')
+        assert.deepEqual(first.notices.map((notice) => notice.error), ['a', 'a'])
+        first.fire(after)
+        const late = runtime.streamSimple(modelOf('omni'), {}, { signal })
+        assert.equal((await collect(late)).at(-1)?.type, 'done')
+        assert.deepEqual(first.notices.map((notice) => notice.error), ['a', 'a'])
+        assert.deepEqual(second.notices.map((notice) => notice.error), ['b'])
+      }
+    }
+  })
+test('of loads of one session the last serves a request with its id', async () => {
+  const runtime = new FakeRuntime([failed('a')])
+  const first = started(runtime)
+  // The same session connected twice has one id in both loads.
+  const second = new FakePi(runtime, first.id)
+  install(second as unknown as Pi, compat, settings())
+  second.fire('session_start')
+  const options = { sessionId: first.id }
+  const events = await collect(runtime.streamSimple(modelOf('omni'), {}, options))
+  assert.equal(events.at(-1)?.type, 'done')
+  assert.equal(runtime.calls.length, 2)
+  assert.deepEqual(second.notices.map((notice) => notice.error), ['a'])
+  assert.equal(first.notices.length, 0)
+})
+test('of loads of one session the last serves a request with a signal', async () => {
+  for (const before of ['session_before_compact', 'session_before_tree']) {
+    for (const owned of ['random', 'session']) {
+      const runtime = new FakeRuntime([failed('a')])
+      const first = started(runtime)
+      const second = new FakePi(runtime, first.id)
+      install(second as unknown as Pi, compat, settings())
+      second.fire('session_start')
+      const { signal } = new AbortController()
+      // Both loads of the session get the event and remember the same signal.
+      first.fire(before, { type: before, signal })
+      second.fire(before, { type: before, signal })
+      const sessionId = owned === 'random' ? randomUUID() : first.id
+      const options = { sessionId, signal }
+      const events = await collect(runtime.streamSimple(modelOf('omni'), {}, options))
+      assert.equal(events.at(-1)?.type, 'done')
+      assert.equal(runtime.calls.length, 2)
+      assert.deepEqual(second.notices.map((notice) => notice.error), ['a'])
+      assert.equal(first.notices.length, 0)
+    }
+  }
+})
+test('a request without an owner goes to the last active load', async () => {
+  const runtime = new FakeRuntime([failed('a'), succeeded(), failed('b'), succeeded(),
+    failed('c'), succeeded(), failed('d')])
+  const first = started(runtime)
+  const off = new FakePi(runtime)
+  install(off as unknown as Pi, compat, settings(0))
+  off.fire('session_start')
+  const second = started(runtime)
+  const compaction = new AbortController().signal
+  first.fire('session_before_compact',
+    { type: 'session_before_compact', signal: compaction })
+  const requests = [undefined, { sessionId: randomUUID() },
+    { signal: new AbortController().signal }, { sessionId: off.id }]
+  for (const options of requests) {
+    const events = await collect(runtime.streamSimple(modelOf('omni'), {}, options))
+    assert.equal(events.at(-1)?.type, 'done')
+  }
+  assert.deepEqual(second.notices.map((notice) => notice.error), ['a', 'b', 'c', 'd'])
+  assert.equal(first.notices.length, 0)
+})
+test('a request spends the budget of the load of its session', async () => {
+  const runtime = new FakeRuntime(Array.from({ length: 10 }, () => failed('boom')))
+  const first = started(runtime, 3)
+  const second = started(runtime, 111)
+  const options = { sessionId: first.id }
+  const events = await collect(runtime.streamSimple(modelOf('omni'), {}, options))
+  assert.equal(events.at(-1)?.type, 'error')
+  assert.equal(runtime.calls.length, 4)
+  assert.deepEqual(first.notices.map((notice) => notice.budget), [3, 3, 3])
+  assert.equal(second.notices.length, 0)
+})
+test('a request of an ended session goes to the last active load', async () => {
+  for (const last of [false, true]) {
+    for (const stale of [false, true]) {
+      const runtime = new FakeRuntime([failed('a')])
+      const first = started(runtime)
+      const second = started(runtime)
+      const [owner, other] = last ? [second, first] : [first, second]
+      if (stale) owner.stale = true
+      else owner.fire('session_shutdown')
+      const options = { sessionId: owner.id }
+      const events = await collect(runtime.streamSimple(modelOf('omni'), {}, options))
+      assert.equal(events.at(-1)?.type, 'done')
+      assert.equal(runtime.calls.length, 2)
+      assert.equal(owner.notices.length, 0)
+      assert.deepEqual(other.notices.map((notice) => notice.error), ['a'])
+    }
+  }
+})
+test('a load of another copy of the module serves the requests of its session',
+  async () => {
+    const copy = await import(COPY) as { install: typeof install }
+    const runtime = new FakeRuntime([failed('a')])
+    const first = new FakePi(runtime)
+    copy.install(first as unknown as Pi, compat, settings())
+    first.fire('session_start')
+    const second = started(runtime)
+    const options = { sessionId: first.id }
+    const events = await collect(runtime.streamSimple(modelOf('omni'), {}, options))
+    assert.equal(events.at(-1)?.type, 'done')
+    assert.deepEqual(first.notices.map((notice) => notice.error), ['a'])
+    assert.equal(second.notices.length, 0)
+  })
+test('the interception of commit 9409057 and new loads serve a request once',
+  async () => {
+    const failures = (): Event[][] => Array.from({ length: 10 }, () => failed('boom'))
+    // The old interception comes first, and new loads join it: the last of them gets
+    // the request of the first one from the old interception.
+    const before = new FakeRuntime(failures())
+    const old = load9409057(1)
+    intercept9409057(before).push(old)
+    const { streamSimple } = before
+    const first = started(before, 3)
+    const last = started(before)
+    assert.equal(before.streamSimple, streamSimple)
+    const options = { sessionId: first.id }
+    const events = await collect(before.streamSimple(modelOf('omni'), {}, options))
+    assert.equal(events.at(-1)?.type, 'error')
+    assert.equal(before.calls.length, 4)
+    assert.equal(first.notices.length, 3)
+    assert.equal(last.notices.length, 0)
+    assert.equal(old.served, 0)
+    // A new load comes first, and a load of the old commit joins its interception.
+    const after = new FakeRuntime(failures())
+    const early = started(after, 3)
+    const joined = load9409057(1)
+    loadsOf(after).push(joined)
+    const own = { sessionId: early.id }
+    const served = await collect(after.streamSimple(modelOf('omni'), {}, own))
+    assert.equal(served.at(-1)?.type, 'error')
+    assert.equal(after.calls.length, 2)
+    assert.equal(joined.served, 1)
+    assert.equal(early.notices.length, 0)
+  })
