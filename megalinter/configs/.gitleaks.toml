@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = 'Ignore patch files'
+paths = ['\.patch$']
