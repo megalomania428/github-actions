@@ -30,7 +30,17 @@ An older version of this file, at commit `9409057`, gives every request to the l
 
 Earlier versions of this file, at commits `ee210a5`, `9a98947`, `4f3fbd2` and `69bb8e9`, wrap the providers instead and never join that interception, so the single budget of a request is not promised for them.
 
-Errors before a request is sent are retried as well, such as an unknown provider, a provider without configured auth or a failed OAuth refresh. Requests that extensions send through the `pi-ai` package or a provider directly bypass the runtime and get no retries of this extension. The retries show nothing in the interface: the extension only emits `review:retry` on `pi.events`, and pi gets the error once the budget is spent.
+Errors before a request is sent are retried as well, such as an unknown provider, a provider without configured auth or a failed OAuth refresh. Requests that extensions send through the `pi-ai` package or a provider directly bypass the runtime and get no retries of this extension.
+
+A load of this version of the file adds an entry of the `llm-retry` type to the session of the owner for each failure with a retry of a request with an owner, as it emits `review:retry` on `pi.events`. The text holds the error in one line of up to 200 characters, the retry number and delay and the budget left. Once the next delay does not fit the budget, an error entry says that no retry follows, and pi shows the failed response after it.
+
+The details of an entry hold the error, cut to 16000 characters with `…` when longer, and its JSON is laid out only when the text from the first bracket parses whole and only whitespace changes. An error equal to its one-line text has no details. The TUI of pi shows an entry as one line and adds the details under it while tool output is expanded, by `Ctrl+O` by default.
+
+The TUI shows the entries with the retries off as well. PI WEB shows them as notice cards only when it can show `custom` entries with `data.notice`; versions without that do not show them. The entries never reach the context of the model, so they do not break the prompt cache, live or in a reopened session.
+
+Requests without an owner add no entries in any session, nor do cancellations and context overflows. Requests that a load of an older version of this file serves, such as commit `9409057` or earlier, get no entries either until pi or the PI WEB daemon restarts, since such a load only emits `review:retry`. Without a user interface and with `--no-session` the entries are written as well, in the second case to the memory of pi only.
+
+A failed write of an entry stops neither the retries nor `review:retry`, but pi keeps the lost entry as the leaf in memory and saves the next response after it, so the history of a session opened again may start after the lost entry. Pi before 0.80.4 has no entry renderers, so its TUI hides the entries.
 
 Run the tests with `node --test review-pi_dev/retry.test.ts` on Node 23.6 or newer, which strips the types without extra packages.
 
