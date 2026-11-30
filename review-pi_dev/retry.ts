@@ -104,17 +104,41 @@ interface OperationEvent {
   signal?: unknown
 }
 type Operation = 'compaction' | 'tree'
+type Level = 'warning' | 'error'
+// The notice of an entry, as PI WEB and the renderer below read it.
+interface Notice {
+  text: string
+  level: Level
+  details?: string
+}
+interface Theme {
+  fg: (color: string, text: string) => string
+}
+type Renderer = (entry: { data?: unknown }, options: { expanded: boolean },
+  theme: Theme) => object | undefined
+// The part of @earendil-works/pi-tui used by the renderer.
+interface Tui {
+  Text: new (text: string, paddingX: number, paddingY: number) => object
+}
 interface Api {
   on: <T>(name: string, handler: (event: T, ctx: Context) => void) => void
   events: {
     emit: (channel: string, data: unknown) => void
   }
+  appendEntry: (customType: string, data: unknown) => void
+  // Pi has entry renderers since 0.80.4.
+  registerEntryRenderer?: (customType: string, renderer: Renderer) => void
 }
 // Module names are kept in constants, so TypeScript does not look for their types.
 const COMPAT = '@earendil-works/pi-ai/compat'
 const AGENT = '@earendil-works/pi-coding-agent'
+const TUI = '@earendil-works/pi-tui'
 const FS = 'node:fs'
 const PATH = 'node:path'
+const CUSTOM_TYPE = 'llm-retry'
+// Lengths in code points: the details stay within the 64 KiB in UTF-8 that PI WEB shows.
+const SHORT_LIMIT = 200
+const DETAILS_LIMIT = 16000
 const DEFAULT_BUDGET = 111
 // Backoff of go-lib-ci in seconds.
 const INITIAL_DELAY = 1
@@ -163,6 +187,85 @@ function delayOf (retry: number): number {
   const cycle = (Math.floor(MAX_DELAY / DELAY_STEP) + 1) * STEP_RETRIES
   const block = Math.floor(((retry - 1) % cycle) / STEP_RETRIES)
   return Math.min(block * DELAY_STEP + INITIAL_DELAY, MAX_DELAY)
+}
+// Cut the text to the limit in code points, so no surrogate pair is split.
+function cut (text: string, limit: number): string {
+  let count = 0
+  let end = 0
+  let head = 0
+  // At most limit + 1 points are visited, whatever the length of the text.
+  for (const point of text) {
+    if (count === limit) return `${text.slice(0, head)}…`
+    if (count === limit - 1) head = end
+    end += point.length
+    count++
+  }
+  return text
+}
+// The error squeezed into one line for the text of an entry, control characters
+// counted as spaces, so escape sequences of an external program do not reach the TUI.
+function shortOf (error: string): string {
+  const line = error.replace(/[\s\p{Cc}]+/gu, ' ').trim()
+  return cut(line === '' ? 'no details' : line, SHORT_LIMIT)
+}
+// The text without the whitespace between the tokens of JSON, the strings untouched.
+function squeezed (text: string): string {
+  const parts: string[] = []
+  let quoted = false
+  let escaped = false
+  let from = 0
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') quoted = false
+    } else if (char === '"') {
+      quoted = true
+    } else if (char === ' ' || char === '\t' || char === '\n' || char === '\r') {
+      parts.push(text.slice(from, index))
+      from = index + 1
+    }
+  }
+  parts.push(text.slice(from))
+  return parts.join('')
+}
+// Pi puts the body of a provider error after its status and cuts a long body, so the JSON
+// is laid out only when the text from the first bracket parses whole.
+function detailsOf (error: string): string {
+  const start = error.search(/[[{]/)
+  if (start < 0) return error
+  try {
+    const candidate = error.slice(start)
+    const value = JSON.parse(candidate) as unknown
+    // A JSON round trip changes big integers, repeated keys, numeric keys, and the
+    // spelling of numbers and strings, so the layout may change only whitespace.
+    // Stringify throws on JSON nested deeper than its stack.
+    if (squeezed(candidate) !== JSON.stringify(value)) return error
+    const json = JSON.stringify(value, null, 2)
+    const head = error.slice(0, start)
+    return head === '' ? json : `${head}\n${json}`
+  } catch {
+    return error
+  }
+}
+// The notice of an entry of another shape is skipped instead of breaking the TUI.
+function rendererOf (tui: Tui): Renderer {
+  return (entry, options, theme) => {
+    const notice = (entry.data as { notice?: unknown } | null | undefined)?.notice
+    if (typeof notice !== 'object' || notice === null) return undefined
+    const { text, level, details } = notice as Record<string, unknown>
+    if (typeof text !== 'string' || text === '') return undefined
+    const color = level === 'warning' || level === 'error' ? level : 'muted'
+    const lines = [theme.fg(color, `${CUSTOM_TYPE}: ${text}`)]
+    if (options.expanded && typeof details === 'string' && details !== '') {
+      // No spread: the arguments of a call are limited, and the details are not.
+      for (const line of details.split(/\r?\n/)) {
+        lines.push(theme.fg('dim', line.replace(/(?!\t)\p{Cc}/gu, '')))
+      }
+    }
+    return new tui.Text(lines.join('\n'), 1, 0)
+  }
 }
 // Retries of pi itself would multiply the attempts made here.
 function checkPiRetries (value: unknown): void {
@@ -250,6 +353,15 @@ class Retries implements Owner {
       this.pi.events.emit('review:retry', data)
     } catch {
       this.detach()
+    }
+  }
+
+  record (data: object): void {
+    if (!this.active) return
+    try {
+      this.pi.appendEntry(CUSTOM_TYPE, data)
+    } catch {
+      // A stale pi or a failed write of the session file must not stop the retries.
     }
   }
 
@@ -368,9 +480,15 @@ class RetryingRequest {
     for (let retry = 1; ; retry++) {
       const failure = await this.attempt()
       if (failure === undefined) return
+      const error = failure.errorMessage ?? 'no details'
       const delay = delayOf(retry)
+      if (!this.retryable(failure)) {
+        this.finish(failure)
+        return
+      }
       // Stop once the next delay would push the sum of the delays past the budget.
-      if (waited + delay > this.retries.budget || !this.retryable(failure)) {
+      if (waited + delay > this.retries.budget) {
+        this.record('error', error, retry, delay, waited)
         this.finish(failure)
         return
       }
@@ -382,13 +500,8 @@ class RetryingRequest {
         this.finish(this.abort(failure))
         return
       }
-      this.retries.notify({
-        error: failure.errorMessage ?? 'no details',
-        retry,
-        delay,
-        waited,
-        budget: this.retries.budget
-      })
+      this.retries.notify({ error, retry, delay, waited, budget: this.retries.budget })
+      this.record('warning', error, retry, delay, waited)
       await timer
       if (this.aborted()) {
         this.finish(this.abort(failure))
@@ -418,6 +531,27 @@ class RetryingRequest {
       return this.failure(error)
     }
     return this.failure('stream ended without a result')
+  }
+
+  // Only a request recognized by a load writes entries, to the session of that load.
+  private record (level: Level, error: string, retry: number, delay: number,
+    waited: number): void {
+    if (this.claim === undefined) return
+    const budget = this.retries.budget
+    try {
+      const text = String(error)
+      const short = shortOf(text)
+      const next = level === 'warning'
+        ? `, retry ${retry} in ${delay}s, `
+        : `, no retry ${retry} in ${delay}s: `
+      const left = `${budget - waited}s of ${budget}s budget left`
+      const notice: Notice = { text: `${short}${next}${left}`, level }
+      const details = cut(detailsOf(text), DETAILS_LIMIT)
+      if (details !== short && details !== '') notice.details = details
+      this.retries.record({ notice, error, retry, delay, waited, budget })
+    } catch {
+      // A provider may break the type of errorMessage, and only the entry is lost then.
+    }
   }
 
   private aborted (): boolean {
@@ -454,7 +588,15 @@ class RetryingRequest {
   }
 }
 // Check the settings and subscribe to the events; kept apart from the imports for tests.
-export function install (pi: Api, compat: Compat, settings: Settings): void {
+export function install (pi: Api, compat: Compat, settings: Settings, tui?: Tui): void {
+  // The renderer shows the entries written earlier with the retries off as well.
+  if (tui !== undefined && typeof pi.registerEntryRenderer === 'function') {
+    try {
+      pi.registerEntryRenderer(CUSTOM_TYPE, rendererOf(tui))
+    } catch {
+      // Without the renderer the TUI hides the entries, and the retries go on.
+    }
+  }
   const budget = budgetOf(settings.llmRetries)
   if (budget === 0) return
   checkPiRetries(settings.retry)
@@ -482,5 +624,7 @@ export default async function (pi: Api): Promise<void> {
   }
   const { join } = await import(PATH) as { join: (...parts: string[]) => string }
   const text = readFileSync(join(getAgentDir(), 'settings.json'), 'utf8')
-  install(pi, compat, JSON.parse(text) as Settings)
+  // The entries are written without the TUI module as well.
+  const tui = await import(TUI).catch(() => undefined) as Tui | undefined
+  install(pi, compat, JSON.parse(text) as Settings, tui)
 }
