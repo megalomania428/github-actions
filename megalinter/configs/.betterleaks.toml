@@ -1,0 +1,4 @@
+prefilter = '''matchesAny((attributes["path"] ?? ""), [`\.patch$`])'''
+
+[extend]
+useDefault = true
